@@ -1,0 +1,878 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/balancetracker
+          mkdir -p app/src/main/res/layout app/src/main/res/values app/src/main/res/xml
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "BalanceTracker"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.balancetracker"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.balancetracker"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 3
+                  versionName = "3.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".BalanceWidget"
+                      android:exported="true"
+                      android:label="@string/app_name">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/balance_widget_info" />
+                  </receiver>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/balancetracker/BudgetStore.kt <<'EOF'
+          package com.example.balancetracker
+
+          import android.content.Context
+          import java.math.BigDecimal
+          import java.math.RoundingMode
+
+          /**
+           * Stores named accounts (e.g. Salary, Savings), each with its own balance
+           * and its own expense list. Money is kept as Long "cents" (paise).
+           */
+          object BudgetStore {
+
+              private const val PREFS = "budget_prefs"
+              private const val KEY_ACCOUNTS = "accounts" // lines: "<id>\t<name>\t<balanceCents>"
+              private const val KEY_SELECTED = "selected_account_id"
+
+              data class Account(val id: String, val name: String, val balanceCents: Long)
+              data class Expense(val cents: Long, val note: String)
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              private fun expensesKey(accountId: String) = "exp_$accountId" // lines: "<cents>\t<note>"
+
+              private fun cleanText(text: String): String =
+                  text.replace('\t', ' ').replace('\n', ' ').trim()
+
+              // ---------- Accounts ----------
+
+              fun getAccounts(ctx: Context): List<Account> {
+                  val raw = prefs(ctx).getString(KEY_ACCOUNTS, "") ?: ""
+                  return raw.lines()
+                      .filter { it.split('\t').size == 3 }
+                      .map {
+                          val p = it.split('\t')
+                          Account(p[0], p[1], p[2].toLong())
+                      }
+              }
+
+              private fun saveAccounts(ctx: Context, list: List<Account>) {
+                  val raw = list.joinToString("\n") { "${it.id}\t${it.name}\t${it.balanceCents}" }
+                  prefs(ctx).edit().putString(KEY_ACCOUNTS, raw).apply()
+                  BalanceWidget.updateAll(ctx)
+              }
+
+              /** The account shown in the widget and the app. Falls back to the first account. */
+              fun selectedAccount(ctx: Context): Account? {
+                  val accounts = getAccounts(ctx)
+                  if (accounts.isEmpty()) return null
+                  val selectedId = prefs(ctx).getString(KEY_SELECTED, null)
+                  return accounts.firstOrNull { it.id == selectedId } ?: accounts.first()
+              }
+
+              fun cycleSelected(ctx: Context, delta: Int) {
+                  val accounts = getAccounts(ctx)
+                  val current = selectedAccount(ctx) ?: return
+                  val index = accounts.indexOfFirst { it.id == current.id }
+                  val size = accounts.size
+                  val next = accounts[((index + delta) % size + size) % size]
+                  prefs(ctx).edit().putString(KEY_SELECTED, next.id).apply()
+                  BalanceWidget.updateAll(ctx)
+              }
+
+              /**
+               * Creates a new account, or if the name already exists, updates its balance
+               * and clears its expenses (the monthly reset).
+               */
+              fun saveAccount(ctx: Context, name: String, cents: Long) {
+                  val cleanName = cleanText(name)
+                  val accounts = getAccounts(ctx).toMutableList()
+                  val index = accounts.indexOfFirst { it.name.equals(cleanName, ignoreCase = true) }
+                  if (index >= 0) {
+                      val existing = accounts[index]
+                      accounts[index] = existing.copy(balanceCents = cents)
+                      prefs(ctx).edit().putString(expensesKey(existing.id), "").apply()
+                  } else {
+                      accounts.add(Account(System.currentTimeMillis().toString(), cleanName, cents))
+                  }
+                  saveAccounts(ctx, accounts)
+              }
+
+              /** Deletes the account with this name (and its expenses). Returns false if not found. */
+              fun deleteAccount(ctx: Context, name: String): Boolean {
+                  val cleanName = cleanText(name)
+                  val accounts = getAccounts(ctx)
+                  val target = accounts.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                      ?: return false
+                  prefs(ctx).edit().remove(expensesKey(target.id)).apply()
+                  saveAccounts(ctx, accounts.filter { it.id != target.id })
+                  return true
+              }
+
+              // ---------- Expenses ----------
+
+              fun getExpenses(ctx: Context, accountId: String): List<Expense> {
+                  val raw = prefs(ctx).getString(expensesKey(accountId), "") ?: ""
+                  return raw.lines()
+                      .filter { it.split('\t').size == 2 }
+                      .map {
+                          val p = it.split('\t')
+                          Expense(p[0].toLong(), p[1])
+                      }
+              }
+
+              private fun saveExpenses(ctx: Context, accountId: String, list: List<Expense>) {
+                  val raw = list.joinToString("\n") { "${it.cents}\t${it.note}" }
+                  prefs(ctx).edit().putString(expensesKey(accountId), raw).apply()
+                  BalanceWidget.updateAll(ctx)
+              }
+
+              fun addExpense(ctx: Context, accountId: String, cents: Long, note: String) {
+                  saveExpenses(ctx, accountId, getExpenses(ctx, accountId) + Expense(cents, cleanText(note)))
+              }
+
+              fun removeLastExpense(ctx: Context, accountId: String): Boolean {
+                  val all = getExpenses(ctx, accountId)
+                  if (all.isEmpty()) return false
+                  saveExpenses(ctx, accountId, all.dropLast(1))
+                  return true
+              }
+
+              fun spentCents(ctx: Context, accountId: String): Long =
+                  getExpenses(ctx, accountId).sumOf { it.cents }
+
+              // ---------- Formatting ----------
+
+              /** Turns "1234.50" or "1,234" into 123450 cents. Returns null if invalid. */
+              fun parseToCents(text: String): Long? {
+                  val cleaned = text.trim().replace(",", "")
+                  if (cleaned.isEmpty()) return null
+                  return try {
+                      BigDecimal(cleaned)
+                          .movePointRight(2)
+                          .setScale(0, RoundingMode.HALF_UP)
+                          .longValueExact()
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              fun formatCents(cents: Long): String {
+                  val sign = if (cents < 0) "-" else ""
+                  val abs = kotlin.math.abs(cents)
+                  val rupees = abs / 100
+                  val paise = (abs % 100).toString().padStart(2, '0')
+                  return "$sign₹$rupees.$paise"
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/balancetracker/BalanceWidget.kt <<'EOF'
+          package com.example.balancetracker
+
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+
+          /**
+           * Home-screen widget: pick an account with < and >, see its balance,
+           * and add expenses with the keypad. Taps are sent back here as broadcasts.
+           */
+          class BalanceWidget : AppWidgetProvider() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == ACTION_KEY) {
+                      val key = intent.getStringExtra(EXTRA_KEY) ?: return
+                      handleKey(context, key)
+                      return
+                  }
+                  super.onReceive(context, intent)
+              }
+
+              override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+                  for (id in appWidgetIds) {
+                      updateWidget(context, appWidgetManager, id)
+                  }
+              }
+
+              companion object {
+
+                  const val ACTION_KEY = "com.example.balancetracker.KEY"
+                  const val EXTRA_KEY = "key"
+
+                  private const val PREFS = "widget_prefs"
+                  private const val KEY_PENDING = "pending"
+
+                  // Every tappable element and the view id it lives under in widget_balance.xml
+                  private val KEY_VIEWS = listOf(
+                      "PREV" to R.id.kPrev, "NEXT" to R.id.kNext,
+                      "1" to R.id.k1, "2" to R.id.k2, "3" to R.id.k3, "BK" to R.id.kBK,
+                      "4" to R.id.k4, "5" to R.id.k5, "6" to R.id.k6, "CLR" to R.id.kCLR,
+                      "7" to R.id.k7, "8" to R.id.k8, "9" to R.id.k9, "." to R.id.kDot,
+                      "0" to R.id.k0, "00" to R.id.k00, "OK" to R.id.kOK
+                  )
+
+                  private fun getPending(ctx: Context): String =
+                      ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                          .getString(KEY_PENDING, "") ?: ""
+
+                  private fun setPending(ctx: Context, value: String) {
+                      ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                          .edit()
+                          .putString(KEY_PENDING, value)
+                          .apply()
+                      updateAll(ctx)
+                  }
+
+                  private fun handleKey(ctx: Context, key: String) {
+                      val current = getPending(ctx)
+                      when (key) {
+                          "PREV" -> {
+                              BudgetStore.cycleSelected(ctx, -1)
+                              setPending(ctx, "")
+                          }
+                          "NEXT" -> {
+                              BudgetStore.cycleSelected(ctx, 1)
+                              setPending(ctx, "")
+                          }
+                          "CLR" -> setPending(ctx, "")
+                          "BK" -> setPending(ctx, current.dropLast(1))
+                          "OK" -> {
+                              val account = BudgetStore.selectedAccount(ctx)
+                              val cents = BudgetStore.parseToCents(current)
+                              if (account != null && cents != null && cents > 0) {
+                                  BudgetStore.addExpense(ctx, account.id, cents, "Expense")
+                                  setPending(ctx, "")
+                              }
+                          }
+                          "." -> {
+                              if (!current.contains('.')) {
+                                  setPending(ctx, if (current.isEmpty()) "0." else "$current.")
+                              }
+                          }
+                          else -> {
+                              val dot = current.indexOf('.')
+                              val allowed = if (dot >= 0) {
+                                  (current.length - dot - 1) + key.length <= 2 // max 2 decimal places
+                              } else {
+                                  current.length + key.length <= 7 // max 7 digits
+                              }
+                              if (allowed) setPending(ctx, current + key)
+                          }
+                      }
+                  }
+
+                  fun updateWidget(context: Context, manager: AppWidgetManager, widgetId: Int) {
+                      val views = RemoteViews(context.packageName, R.layout.widget_balance)
+
+                      val account = BudgetStore.selectedAccount(context)
+                      if (account == null) {
+                          views.setTextViewText(R.id.widget_name, "No account yet")
+                          views.setTextViewText(R.id.widget_remaining, "--")
+                          views.setTextViewText(R.id.widget_sub, "Open the app to add one")
+                      } else {
+                          val spent = BudgetStore.spentCents(context, account.id)
+                          views.setTextViewText(R.id.widget_name, account.name)
+                          views.setTextViewText(
+                              R.id.widget_remaining,
+                              BudgetStore.formatCents(account.balanceCents - spent)
+                          )
+                          views.setTextViewText(
+                              R.id.widget_sub,
+                              "Spent ${BudgetStore.formatCents(spent)} of ${BudgetStore.formatCents(account.balanceCents)}"
+                          )
+                      }
+
+                      val pendingText = getPending(context)
+                      views.setTextViewText(
+                          R.id.widget_pending,
+                          if (pendingText.isEmpty()) "Type amount" else "₹ $pendingText"
+                      )
+
+                      KEY_VIEWS.forEachIndexed { index, (key, viewId) ->
+                          val intent = Intent(context, BalanceWidget::class.java)
+                              .setAction(ACTION_KEY)
+                              .putExtra(EXTRA_KEY, key)
+                          val pi = PendingIntent.getBroadcast(
+                              context,
+                              index,
+                              intent,
+                              PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                          )
+                          views.setOnClickPendingIntent(viewId, pi)
+                      }
+
+                      manager.updateAppWidget(widgetId, views)
+                  }
+
+                  fun updateAll(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(ComponentName(context, BalanceWidget::class.java))
+                      for (id in ids) {
+                          updateWidget(context, manager, id)
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/balancetracker/MainActivity.kt <<'EOF'
+          package com.example.balancetracker
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var accountName: EditText
+              private lateinit var balanceInput: EditText
+              private lateinit var expenseAmount: EditText
+              private lateinit var expenseNote: EditText
+              private lateinit var selectedSummary: TextView
+              private lateinit var allAccounts: TextView
+              private lateinit var expenseList: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  accountName = findViewById(R.id.account_name)
+                  balanceInput = findViewById(R.id.balance_input)
+                  expenseAmount = findViewById(R.id.expense_amount)
+                  expenseNote = findViewById(R.id.expense_note)
+                  selectedSummary = findViewById(R.id.selected_summary)
+                  allAccounts = findViewById(R.id.all_accounts)
+                  expenseList = findViewById(R.id.expense_list)
+
+                  findViewById<Button>(R.id.btn_prev).setOnClickListener {
+                      BudgetStore.cycleSelected(this, -1)
+                      refresh()
+                  }
+
+                  findViewById<Button>(R.id.btn_next).setOnClickListener {
+                      BudgetStore.cycleSelected(this, 1)
+                      refresh()
+                  }
+
+                  findViewById<Button>(R.id.save_account).setOnClickListener {
+                      val name = accountName.text.toString().trim()
+                      val cents = BudgetStore.parseToCents(balanceInput.text.toString())
+                      if (name.isEmpty()) {
+                          toast("Enter an account name")
+                      } else if (cents == null || cents < 0) {
+                          toast("Enter a valid balance")
+                      } else {
+                          BudgetStore.saveAccount(this, name, cents)
+                          balanceInput.text.clear()
+                          toast("Saved $name. Its expenses were reset.")
+                      }
+                      refresh()
+                  }
+
+                  findViewById<Button>(R.id.delete_account).setOnClickListener {
+                      val name = accountName.text.toString().trim()
+                      if (BudgetStore.deleteAccount(this, name)) {
+                          toast("Deleted $name")
+                      } else {
+                          toast("No account named \"$name\"")
+                      }
+                      refresh()
+                  }
+
+                  findViewById<Button>(R.id.add_expense).setOnClickListener {
+                      val account = BudgetStore.selectedAccount(this)
+                      val cents = BudgetStore.parseToCents(expenseAmount.text.toString())
+                      if (account == null) {
+                          toast("Create an account first")
+                      } else if (cents == null || cents <= 0) {
+                          toast("Enter a valid amount")
+                      } else {
+                          val note = expenseNote.text.toString().trim().ifBlank { "Expense" }
+                          BudgetStore.addExpense(this, account.id, cents, note)
+                          expenseAmount.text.clear()
+                          expenseNote.text.clear()
+                          toast("Added to ${account.name}")
+                      }
+                      refresh()
+                  }
+
+                  findViewById<Button>(R.id.undo_last).setOnClickListener {
+                      val account = BudgetStore.selectedAccount(this)
+                      val removed = account != null && BudgetStore.removeLastExpense(this, account.id)
+                      toast(if (removed) "Last expense removed" else "No expense to undo")
+                      refresh()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val account = BudgetStore.selectedAccount(this)
+
+                  selectedSummary.text = if (account == null) {
+                      "No accounts yet. Create one below."
+                  } else {
+                      val spent = BudgetStore.spentCents(this, account.id)
+                      "Showing: ${account.name}\n" +
+                              "Balance: ${fmt(account.balanceCents)}\n" +
+                              "Spent: ${fmt(spent)}\n" +
+                              "Remaining: ${fmt(account.balanceCents - spent)}"
+                  }
+
+                  val accounts = BudgetStore.getAccounts(this)
+                  allAccounts.text = if (accounts.isEmpty()) {
+                      "No accounts"
+                  } else {
+                      accounts.joinToString("\n") {
+                          "${it.name}: ${fmt(it.balanceCents - BudgetStore.spentCents(this, it.id))} left"
+                      }
+                  }
+
+                  expenseList.text = if (account == null) {
+                      ""
+                  } else {
+                      val list = BudgetStore.getExpenses(this, account.id)
+                      if (list.isEmpty()) {
+                          "No expenses yet"
+                      } else {
+                          list.reversed().joinToString("\n") { "${fmt(it.cents)}  ${it.note}" }
+                      }
+                  }
+              }
+
+              private fun fmt(cents: Long): String = BudgetStore.formatCents(cents)
+
+              private fun toast(message: String) {
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="20dp">
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal">
+
+                      <Button
+                          android:id="@+id/btn_prev"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="◀ Prev" />
+
+                      <Button
+                          android:id="@+id/btn_next"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Next ▶" />
+
+                  </LinearLayout>
+
+                  <TextView
+                      android:id="@+id/selected_summary"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="12dp"
+                      android:paddingBottom="12dp"
+                      android:textSize="18sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/all_accounts"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingBottom="8dp"
+                      android:textSize="14sp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Create account or set its monthly balance"
+                      android:textStyle="bold" />
+
+                  <EditText
+                      android:id="@+id/account_name"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Account name (e.g. Salary)"
+                      android:inputType="text" />
+
+                  <EditText
+                      android:id="@+id/balance_input"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Balance (₹)"
+                      android:inputType="numberDecimal" />
+
+                  <Button
+                      android:id="@+id/save_account"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Save account (resets its expenses)" />
+
+                  <Button
+                      android:id="@+id/delete_account"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Delete account named above" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Add expense to the shown account"
+                      android:textStyle="bold" />
+
+                  <EditText
+                      android:id="@+id/expense_amount"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Amount (₹)"
+                      android:inputType="numberDecimal" />
+
+                  <EditText
+                      android:id="@+id/expense_note"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:hint="Note (optional)"
+                      android:inputType="text" />
+
+                  <Button
+                      android:id="@+id/add_expense"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Add expense" />
+
+                  <Button
+                      android:id="@+id/undo_last"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Undo last expense" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Expenses for the shown account"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/expense_list"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="8dp"
+                      android:textSize="15sp" />
+
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat > app/src/main/res/layout/widget_balance.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#FF263238"
+              android:orientation="vertical"
+              android:padding="8dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <TextView
+                      android:id="@+id/kPrev"
+                      android:layout_width="48dp"
+                      android:layout_height="40dp"
+                      android:background="#FF455A64"
+                      android:gravity="center"
+                      android:text="◀"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="20sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/widget_name"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:gravity="center"
+                      android:textColor="#FF80CBC4"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/kNext"
+                      android:layout_width="48dp"
+                      android:layout_height="40dp"
+                      android:background="#FF455A64"
+                      android:gravity="center"
+                      android:text="▶"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="20sp"
+                      android:textStyle="bold" />
+
+              </LinearLayout>
+
+              <TextView
+                  android:id="@+id/widget_remaining"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:text="₹0.00"
+                  android:textColor="#FFFFFFFF"
+                  android:textSize="22sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/widget_sub"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:textColor="#FFB0BEC5"
+                  android:textSize="10sp" />
+
+              <TextView
+                  android:id="@+id/widget_pending"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:paddingTop="4dp"
+                  android:paddingBottom="4dp"
+                  android:text="Type amount"
+                  android:textColor="#FF80CBC4"
+                  android:textSize="18sp"
+                  android:textStyle="bold" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:orientation="horizontal">
+
+                  <TextView android:id="@+id/k1" style="@style/Key" android:text="1" />
+                  <TextView android:id="@+id/k2" style="@style/Key" android:text="2" />
+                  <TextView android:id="@+id/k3" style="@style/Key" android:text="3" />
+                  <TextView android:id="@+id/kBK" style="@style/Key" android:text="DEL" android:background="#FF6D4C41" />
+
+              </LinearLayout>
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:orientation="horizontal">
+
+                  <TextView android:id="@+id/k4" style="@style/Key" android:text="4" />
+                  <TextView android:id="@+id/k5" style="@style/Key" android:text="5" />
+                  <TextView android:id="@+id/k6" style="@style/Key" android:text="6" />
+                  <TextView android:id="@+id/kCLR" style="@style/Key" android:text="C" android:background="#FF6D4C41" />
+
+              </LinearLayout>
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:orientation="horizontal">
+
+                  <TextView android:id="@+id/k7" style="@style/Key" android:text="7" />
+                  <TextView android:id="@+id/k8" style="@style/Key" android:text="8" />
+                  <TextView android:id="@+id/k9" style="@style/Key" android:text="9" />
+                  <TextView android:id="@+id/kDot" style="@style/Key" android:text="." />
+
+              </LinearLayout>
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:orientation="horizontal">
+
+                  <TextView android:id="@+id/k0" style="@style/Key" android:text="0" />
+                  <TextView android:id="@+id/k00" style="@style/Key" android:text="00" />
+                  <TextView
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1" />
+                  <TextView android:id="@+id/kOK" style="@style/Key" android:text="OK" android:background="#FF00897B" />
+
+              </LinearLayout>
+
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Key">
+                  <item name="android:layout_width">0dp</item>
+                  <item name="android:layout_height">match_parent</item>
+                  <item name="android:layout_weight">1</item>
+                  <item name="android:layout_margin">2dp</item>
+                  <item name="android:background">#FF455A64</item>
+                  <item name="android:gravity">center</item>
+                  <item name="android:textColor">#FFFFFFFF</item>
+                  <item name="android:textSize">18sp</item>
+                  <item name="android:textStyle">bold</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/balance_widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:initialLayout="@layout/widget_balance"
+              android:minWidth="250dp"
+              android:minHeight="360dp"
+              android:resizeMode="horizontal|vertical"
+              android:updatePeriodMillis="0"
+              android:widgetCategory="home_screen" />
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Balance Tracker</string>
+          </resources>
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BalanceTracker-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
